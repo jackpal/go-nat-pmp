@@ -18,6 +18,9 @@ type network struct {
 }
 
 func (n *network) call(msg []byte, timeout time.Duration) (result []byte, err error) {
+	if len(n.gateway) == 0 || n.gateway.IsUnspecified() {
+		return nil, fmt.Errorf("invalid gateway IP %v", n.gateway)
+	}
 	var server net.UDPAddr
 	server.IP = n.gateway
 	port := n.port
@@ -36,8 +39,9 @@ func (n *network) call(msg []byte, timeout time.Duration) (result []byte, err er
 	}
 	defer conn.Close()
 
-	// 16 bytes is the maximum result size.
-	result = make([]byte, 16)
+	// 16 bytes is the maximum valid result size; allocate 17 so oversized
+	// replies are detected by protocolChecks instead of silently truncated.
+	result = make([]byte, 17)
 
 	var finalTimeout time.Time
 	if timeout != 0 {
@@ -45,6 +49,7 @@ func (n *network) call(msg []byte, timeout time.Duration) (result []byte, err er
 	}
 
 	needNewDeadline := true
+	shouldWrite := true
 
 	var tries uint
 	for tries = 0; (tries < nAT_TRIES && finalTimeout.IsZero()) || time.Now().Before(finalTimeout); {
@@ -60,9 +65,12 @@ func (n *network) call(msg []byte, timeout time.Duration) (result []byte, err er
 			}
 			needNewDeadline = false
 		}
-		_, err = conn.Write(msg)
-		if err != nil {
-			return
+		if shouldWrite {
+			_, err = conn.Write(msg)
+			if err != nil {
+				return
+			}
+			shouldWrite = false
 		}
 		var bytesRead int
 		var remoteAddr *net.UDPAddr
@@ -71,19 +79,16 @@ func (n *network) call(msg []byte, timeout time.Duration) (result []byte, err er
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 				tries++
 				needNewDeadline = true
+				shouldWrite = true
 				continue
 			}
 			return
 		}
 		if !remoteAddr.IP.Equal(n.gateway) {
-			// Ignore this packet.
-			// Continue without increasing retransmission timeout or deadline.
+			// Ignore stray packet without retransmitting or extending the deadline.
 			continue
 		}
-		// Trim result to actual number of bytes received
-		if bytesRead < len(result) {
-			result = result[:bytesRead]
-		}
+		result = result[:bytesRead]
 		return
 	}
 	err = fmt.Errorf("Timed out trying to contact gateway")

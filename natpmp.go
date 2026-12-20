@@ -1,20 +1,20 @@
-package natpmp
-
-import (
-	"fmt"
-	"net"
-	"time"
-)
-
-// Implement the NAT-PMP protocol, typically supported by Apple routers and open source
-// routers such as DD-WRT and Tomato.
+// Package natpmp implements the NAT-PMP protocol, typically supported by Apple
+// routers and open source routers such as DD-WRT and Tomato.
 //
 // See https://tools.ietf.org/rfc/rfc6886.txt
 //
 // Usage:
 //
-//    client := natpmp.NewClient(gatewayIP)
-//    response, err := client.GetExternalAddress()
+//	client := natpmp.NewClient(gatewayIP)
+//	response, err := client.GetExternalAddress()
+package natpmp
+
+import (
+	"fmt"
+	"math"
+	"net"
+	"time"
+)
 
 // The recommended mapping lifetime for AddPortMapping.
 const RECOMMENDED_MAPPING_LIFETIME_SECONDS = 3600
@@ -106,17 +106,21 @@ func (n *Client) AddPortMapping(protocol string, internalPort, requestedExternal
 		err = fmt.Errorf("requestedExternalPort %d out of range (0-65535)", requestedExternalPort)
 		return
 	}
-	if lifetime < 0 || int64(lifetime) > 4294967295 {
+	if lifetime < 0 || int64(lifetime) > math.MaxUint32 {
 		err = fmt.Errorf("lifetime %d out of range (0-4294967295 seconds)", lifetime)
 		return
 	}
+	return n.addPortMapping(opcode, uint16(internalPort), uint16(requestedExternalPort), uint32(lifetime))
+}
+
+func (n *Client) addPortMapping(opcode byte, internalPort, requestedExternalPort uint16, lifetime uint32) (result *AddPortMappingResult, err error) {
 	msg := make([]byte, 12)
 	msg[0] = 0 // Version 0
 	msg[1] = opcode
 	// [2:3] is reserved.
-	writeNetworkOrderUint16(msg[4:6], uint16(internalPort))
-	writeNetworkOrderUint16(msg[6:8], uint16(requestedExternalPort))
-	writeNetworkOrderUint32(msg[8:12], uint32(lifetime))
+	writeNetworkOrderUint16(msg[4:6], internalPort)
+	writeNetworkOrderUint16(msg[6:8], requestedExternalPort)
+	writeNetworkOrderUint32(msg[8:12], lifetime)
 	response, err := n.rpc(msg, 16)
 	if err != nil {
 		return
@@ -130,14 +134,37 @@ func (n *Client) AddPortMapping(protocol string, internalPort, requestedExternal
 }
 
 // Add (or delete) a port mapping using time.Duration for the lifetime.
-// Note that NAT-PMP specifies lifetimes in seconds, so duration will be truncated to seconds.
+// Pass 0 to delete a mapping. Positive durations must be at least 1 second (so
+// sub-second durations are not silently truncated to 0 and treated as a delete)
+// and at most math.MaxUint32 seconds.
 // Note that this call can take up to 128 seconds to return.
 func (n *Client) AddPortMappingWithDuration(protocol string, internalPort, requestedExternalPort int, duration time.Duration) (result *AddPortMappingResult, err error) {
 	if duration < 0 {
 		return nil, fmt.Errorf("duration %v must not be negative", duration)
 	}
-	seconds := int(duration / time.Second)
-	return n.AddPortMapping(protocol, internalPort, requestedExternalPort, seconds)
+	if duration > 0 && duration < time.Second {
+		return nil, fmt.Errorf("duration %v must be 0 or at least 1s", duration)
+	}
+	var opcode byte
+	switch protocol {
+	case "udp":
+		opcode = 1
+	case "tcp":
+		opcode = 2
+	default:
+		return nil, fmt.Errorf("unknown protocol %v", protocol)
+	}
+	if internalPort < 0 || internalPort > 65535 {
+		return nil, fmt.Errorf("internalPort %d out of range (0-65535)", internalPort)
+	}
+	if requestedExternalPort < 0 || requestedExternalPort > 65535 {
+		return nil, fmt.Errorf("requestedExternalPort %d out of range (0-65535)", requestedExternalPort)
+	}
+	seconds := int64(duration / time.Second)
+	if seconds > math.MaxUint32 {
+		return nil, fmt.Errorf("duration %v out of range (0-%d seconds)", duration, uint64(math.MaxUint32))
+	}
+	return n.addPortMapping(opcode, uint16(internalPort), uint16(requestedExternalPort), uint32(seconds))
 }
 
 func (n *Client) rpc(msg []byte, resultSize int) (result []byte, err error) {
@@ -163,11 +190,19 @@ func protocolChecks(msg []byte, resultSize int, result []byte) (err error) {
 		return
 	}
 	resultCode := readNetworkOrderUint16(result[2:4])
+	// Per RFC 6886 Section 3.5, Unsupported Version (1) may carry opcode 0.
+	if resultCode == 1 {
+		err = fmt.Errorf("Non-zero result code 1 (Unsupported Version)")
+		return
+	}
+	expectedOp := msg[1] | 0x80
+	if result[1] != expectedOp {
+		err = fmt.Errorf("Unexpected opcode %d. Expected %d", result[1], expectedOp)
+		return
+	}
 	if resultCode != 0 {
 		var desc string
 		switch resultCode {
-		case 1:
-			desc = "Unsupported Version"
 		case 2:
 			desc = "Not Authorized/Refused"
 		case 3:
@@ -182,11 +217,6 @@ func protocolChecks(msg []byte, resultSize int, result []byte) (err error) {
 		} else {
 			err = fmt.Errorf("Non-zero result code %d", resultCode)
 		}
-		return
-	}
-	expectedOp := msg[1] | 0x80
-	if result[1] != expectedOp {
-		err = fmt.Errorf("Unexpected opcode %d. Expected %d", result[1], expectedOp)
 		return
 	}
 	if len(result) != resultSize {

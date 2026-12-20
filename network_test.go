@@ -301,3 +301,28 @@ func TestNetworkConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestNetworkInvalidGatewayAndOversizedReply(t *testing.T) {
+	for _, gw := range []net.IP{nil, net.IPv4zero, net.IPv6unspecified} {
+		c := NewClientWithTimeout(gw, 100*time.Millisecond)
+		if _, err := c.GetExternalAddress(); err == nil {
+			t.Errorf("expected error for gateway %v, got nil", gw)
+		}
+	}
+
+	server := startMockServer(t, func(req []byte, src *net.UDPAddr) []byte {
+		resp := make([]byte, 20) // oversized (max valid is 16)
+		resp[0] = 0
+		resp[1] = 0x82
+		return resp
+	})
+	defer server.close()
+
+	c := &Client{
+		caller:  &network{gateway: net.IPv4(127, 0, 0, 1), port: server.port},
+		timeout: time.Second,
+	}
+	if _, err := c.AddPortMapping("tcp", 123, 456, 60); err == nil {
+		t.Fatalf("expected error for oversized 20-byte reply, got nil")
+	}
+}

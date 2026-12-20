@@ -370,4 +370,16 @@ func TestAddPortMappingWithDuration(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error for negative duration, got nil")
 	}
+
+	// Positive sub-second duration must not silently truncate to 0 (delete)
+	_, err = c.AddPortMappingWithDuration("udp", 123, 456, 500*time.Millisecond)
+	if err == nil {
+		t.Fatalf("expected error for sub-second duration, got nil")
+	}
+
+	// Duration exceeding uint32 seconds must fail instead of wrapping on 32-bit
+	_, err = c.AddPortMappingWithDuration("udp", 123, 456, (1<<32)*time.Second)
+	if err == nil {
+		t.Fatalf("expected error for overflowing duration, got nil")
+	}
 }
